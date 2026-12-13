@@ -1,0 +1,195 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Drum Kit Extractor</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:wght@400;600;800&display=swap" rel="stylesheet">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+<style>
+:root{--bg:#e8edf1;--card:#f7f9fb;--ink:#14212b;--mut:#5b6b78;--line:#c7d1d9;--acc:#0f6e8c;--accx:#fff}
+@media(prefers-color-scheme:dark){:root{--bg:#10181e;--card:#18232b;--ink:#e6edf2;--mut:#93a4b1;--line:#2a3944;--acc:#4cb8d9;--accx:#08222b}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font-family:'Bricolage Grotesque',system-ui,sans-serif;line-height:1.5}
+main{max-width:980px;margin:0 auto;padding:32px 20px 64px}
+h1{font-size:clamp(2rem,6vw,3.4rem);font-weight:800;letter-spacing:-.03em;line-height:1;margin:0 0 12px}
+.note{max-width:62ch;color:var(--mut);margin:0 0 24px}
+.drop{display:block;border:2px dashed var(--line);border-radius:14px;padding:28px;text-align:center;cursor:pointer;background:var(--card)}
+.drop.over,.drop:focus-within{border-color:var(--acc)}
+.drop input{position:absolute;opacity:0;width:1px;height:1px}
+.row{display:flex;gap:16px;align-items:center;flex-wrap:wrap;margin:16px 0}
+input[type=number]{width:64px;padding:6px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--ink);font:inherit}
+button{font:inherit;cursor:pointer}
+.go{background:var(--acc);color:var(--accx);border:0;border-radius:10px;padding:10px 18px;font-weight:600}
+.go:focus-visible,.pad .play:focus-visible{outline:3px solid var(--acc);outline-offset:2px}
+#st{color:var(--mut);min-height:1.5em}
+h2{font-size:1.25rem;margin:32px 0 10px}
+h2 small{color:var(--mut);font-weight:400;margin-left:8px}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:10px}
+.pad{background:var(--card);border:1px solid var(--line);border-left:6px solid hsl(var(--h) 60% 48%);border-radius:10px;padding:10px 12px}
+.pad .play{width:100%;text-align:left;background:none;border:0;color:var(--ink);font-weight:600;padding:2px 0}
+.bar{height:4px;background:var(--line);border-radius:2px;margin:6px 0 8px}
+.bar i{display:block;height:100%;border-radius:2px;background:hsl(var(--h) 60% 48%)}
+.pad label{font-size:.85rem;color:var(--mut)}
+@media(prefers-reduced-motion:no-preference){.pad .play:active{transform:scale(.98)}}
+</style>
+</head>
+<body>
+<main>
+<h1>Drum Kit Extractor</h1>
+<p class="note">Subí el stem de batería de una canción (ya separado, por ejemplo desde Tonga Sampler, FL Studio o Serato Sample). La página detecta cada golpe, lo clasifica, elige los mejores, los limpia y arma un kit para exportar. Todo se procesa en tu navegador.</p>
+
+<label class="drop" id="dz">
+  <input type="file" id="f" accept="audio/*">
+  <strong>Elegí o arrastrá el audio de batería</strong><br>
+  <span style="color:var(--mut)">WAV, MP3, FLAC u OGG</span>
+</label>
+
+<div class="row">
+  <label>Golpes por categoría <input type="number" id="max" value="6" min="1" max="20"></label>
+  <button class="go" id="ex" hidden>Exportar kit (ZIP)</button>
+</div>
+<div id="st" role="status"></div>
+<div id="out"></div>
+</main>
+
+<script>
+const CATS=[['kick','Kicks','Kick',20],['snare','Snares','Snare',35],['hihat','HiHats','HiHat',190],['cymbal','Platillos','Platillo',150],['perc','Percusion','Perc',280],['bass','Bajo','Bajo',330]];
+const NEED={kick:.2,snare:.2,hihat:.1,cymbal:.5,perc:.2,bass:.4};
+const $=id=>document.getElementById(id);
+let ctx,hits=[],sr=44100,cur,lastFile;
+
+function fft(re,im){const n=re.length;
+ for(let i=1,j=0;i<n;i++){let b=n>>1;for(;j&b;b>>=1)j^=b;j^=b;if(i<j){[re[i],re[j]]=[re[j],re[i]];[im[i],im[j]]=[im[j],im[i]]}}
+ for(let len=2;len<=n;len<<=1){const a=-2*Math.PI/len,wr=Math.cos(a),wi=Math.sin(a);
+  for(let i=0;i<n;i+=len){let cr=1,ci=0;
+   for(let k=0;k<len/2;k++){const u=i+k,v=u+len/2,xr=re[v]*cr-im[v]*ci,xi=re[v]*ci+im[v]*cr;
+    re[v]=re[u]-xr;im[v]=im[u]-xi;re[u]+=xr;im[u]+=xi;const t=cr*wr-ci*wi;ci=cr*wi+ci*wr;cr=t}}}}
+
+function refine(x,p,N){const a=Math.max(0,p-N/2),b=Math.min(x.length,p+N);let pk=0;
+ for(let i=a;i<b;i++)pk=Math.max(pk,Math.abs(x[i]));
+ for(let i=a;i<b;i++)if(Math.abs(x[i])>pk*.25)return i;return p}
+
+function onsets(x,sr){const N=1024,H=256,w=new Float32Array(N);
+ for(let i=0;i<N;i++)w[i]=.5-.5*Math.cos(2*Math.PI*i/N);
+ const re=new Float32Array(N),im=new Float32Array(N),prev=new Float32Array(N/2),fl=[];
+ for(let p=0;p+N<=x.length;p+=H){
+  for(let i=0;i<N;i++){re[i]=x[p+i]*w[i];im[i]=0}
+  fft(re,im);let f=0;
+  for(let k=1;k<N/2;k++){const m=Math.log1p(100*Math.hypot(re[k],im[k])),d=m-prev[k];if(d>0)f+=d;prev[k]=m}
+  fl.push(f)}
+ let mx=0;for(const v of fl)if(v>mx)mx=v;
+ const out=[],minD=Math.round(.04*sr/H);let last=-1e9;
+ for(let i=3;i<fl.length-3;i++){
+  let m=0,c=0;for(let j=Math.max(0,i-10);j<Math.min(fl.length,i+11);j++){m+=fl[j];c++}m/=c;
+  let pk=true;for(let j=i-3;j<=i+3;j++)if(fl[j]>fl[i])pk=false;
+  if(pk&&fl[i]>m*1.3+mx*.08&&i-last>=minD){out.push(refine(x,i*H,N));last=i}}
+ return out}
+
+function decay(seg,sr){const w=Math.round(.01*sr),r=[];
+ for(let i=0;i+w<=seg.length;i+=w){let s=0;for(let j=0;j<w;j++)s+=seg[i+j]*seg[i+j];r.push(Math.sqrt(s/w))}
+ let pk=0;for(const v of r)pk=Math.max(pk,v);let e=0;r.forEach((v,i)=>{if(v>pk*.03)e=i+1});
+ return Math.max(e,1)*.01}
+
+function feats(seg,sr){const N=2048,re=new Float32Array(N),im=new Float32Array(N);
+ re.set(seg.subarray(0,Math.min(N,seg.length)));fft(re,im);
+ let t=0,cs=0,L=0,M=0,Hh=0;
+ for(let k=1;k<N/2;k++){const f=k*sr/N,p=re[k]*re[k]+im[k]*im[k];t+=p;cs+=f*p;if(f<150)L+=p;else if(f<500)M+=p;else if(f>6000)Hh+=p}
+ t=t||1;return{c:cs/t||1,L:L/t,M:M/t,H:Hh/t}}
+
+function cls(f,d){
+ if(d>.35&&f.L>.6&&f.c<300)return'bass';
+ if(f.L>.45&&f.c<800)return'kick';
+ if(f.H>.4||f.c>6000)return d<.22?'hihat':'cymbal';
+ if(f.M>.1&&f.c>600&&f.c<6500)return'snare';
+ return'perc'}
+
+// Limpieza: quita DC, fade-in/out suaves y normaliza a -1 dBFS
+function slice(chs,a,b,sr){
+ const out=chs.map(c=>{const s=Float32Array.from(c.subarray(a,b));let m=0;for(const v of s)m+=v;m/=s.length;for(let i=0;i<s.length;i++)s[i]-=m;return s});
+ const n=out[0].length,fi=Math.round(.001*sr),fo=Math.min(Math.round(.04*sr),Math.floor(n*.3));let pk=0;
+ for(const s of out){
+  for(let i=0;i<fi&&i<n;i++)s[i]*=i/fi;
+  for(let i=0;i<fo;i++)s[n-1-i]*=.5-.5*Math.cos(Math.PI*i/fo);
+  for(const v of s)pk=Math.max(pk,Math.abs(v))}
+ const g=pk?.89/pk:1;for(const s of out)for(let i=0;i<n;i++)s[i]*=g;return out}
+
+// Punto de enganche para la separación automática (próxima etapa)
+async function separateDrums(buf){return buf}
+
+async function run(file){
+ try{
+  $('st').textContent='Leyendo audio…';
+  ctx=ctx||new AudioContext();
+  let buf=await ctx.decodeAudioData(await file.arrayBuffer());
+  buf=await separateDrums(buf);sr=buf.sampleRate;
+  const chs=[];for(let i=0;i<Math.min(2,buf.numberOfChannels);i++)chs.push(buf.getChannelData(i));
+  const x=new Float32Array(buf.length);
+  for(let i=0;i<x.length;i++){let s=0;for(const c of chs)s+=c[i];x[i]=s/chs.length}
+  let gp=0;for(let i=0;i<x.length;i++)gp=Math.max(gp,Math.abs(x[i]));
+  $('st').textContent='Detectando golpes…';await new Promise(r=>setTimeout(r,30));
+  const on=onsets(x,sr),cand=[];
+  for(let i=0;i<on.length;i++){
+   const st=Math.max(0,on[i]-Math.round(.002*sr)),lim=i+1<on.length?on[i+1]-Math.round(.003*sr):x.length,gap=(lim-st)/sr,en=Math.min(lim,st+Math.round(1.5*sr));
+   if(en-st<.02*sr)continue;
+   const seg=x.subarray(st,en);let pk=0;for(const v of seg)pk=Math.max(pk,Math.abs(v));
+   if(pk<gp*.08)continue;
+   const d=decay(seg,sr),f=feats(seg,sr);
+   cand.push({st,en:Math.min(en,st+Math.round((d+.01)*sr)),pk,gap,f,c:cls(f,d)})}
+  hits=[];const max=+$('max').value||6;
+  for(const [k,folder,pre,hue] of CATS){
+   const g=cand.filter(h=>h.c===k);if(!g.length)continue;
+   const cs=g.map(h=>h.f.c).sort((a,b)=>a-b),med=cs[cs.length>>1];
+   g.forEach(h=>{const iso=Math.min(1,h.gap/NEED[k]),typ=1-Math.min(1,Math.abs(Math.log2(h.f.c/med)));h.s=.3*Math.min(1,h.pk/gp)+.4*iso+.3*typ});
+   g.sort((a,b)=>b.s-a.s);
+   const ch=[];
+   for(const h of g)if(ch.length<max&&ch.every(o=>Math.abs(Math.log2(o.f.c/h.f.c))>.12))ch.push(h);
+   for(const h of g)if(ch.length<Math.min(3,g.length)&&!ch.includes(h))ch.push(h);
+   ch.sort((a,b)=>b.s-a.s).forEach((h,i)=>hits.push({k,folder,name:pre+'_'+String(i+1).padStart(2,'0'),s:h.s,hue,on:true,chs:slice(chs,h.st,h.en,sr)}))}
+  render();
+  $('st').textContent=hits.length?`Listo: ${on.length} golpes detectados, ${hits.length} seleccionados. Tocá cada uno para escucharlo y destildá los que no quieras.`:'No se detectaron golpes. Probá con el stem de batería separado.';
+ }catch(e){$('st').textContent='No se pudo procesar el archivo: '+e.message}}
+
+function render(){const o=$('out');o.innerHTML='';
+ for(const [k,folder,pre,hue] of CATS){
+  const l=hits.filter(h=>h.k===k);if(!l.length)continue;
+  const s=document.createElement('section');s.innerHTML=`<h2>${folder}<small>${l.length}</small></h2><div class="grid"></div>`;
+  const gr=s.querySelector('.grid');
+  l.forEach((h,i)=>{const d=document.createElement('div');d.className='pad';d.style.setProperty('--h',hue);
+   d.innerHTML=`<button class="play">▶ ${h.name}${i?'':' (mejor)'}</button><div class="bar"><i style="width:${Math.round(h.s*100)}%"></i></div><label><input type="checkbox" checked> Incluir</label>`;
+   d.querySelector('.play').onclick=()=>play(h);
+   d.querySelector('input').onchange=e=>h.on=e.target.checked;gr.append(d)});
+  o.append(s)}
+ $('ex').hidden=!hits.length}
+
+function play(h){if(cur)try{cur.stop()}catch{}
+ const b=ctx.createBuffer(h.chs.length,h.chs[0].length,sr);h.chs.forEach((c,i)=>b.copyToChannel(c,i));
+ cur=ctx.createBufferSource();cur.buffer=b;cur.connect(ctx.destination);cur.start()}
+
+function wav(chs,sr){const n=chs[0].length,c=chs.length,b=new DataView(new ArrayBuffer(44+n*c*3));
+ const s=(o,t)=>[...t].forEach((ch,i)=>b.setUint8(o+i,ch.charCodeAt(0)));
+ s(0,'RIFF');b.setUint32(4,36+n*c*3,true);s(8,'WAVEfmt ');b.setUint32(16,16,true);b.setUint16(20,1,true);b.setUint16(22,c,true);
+ b.setUint32(24,sr,true);b.setUint32(28,sr*c*3,true);b.setUint16(32,c*3,true);b.setUint16(34,24,true);s(36,'data');b.setUint32(40,n*c*3,true);
+ let o=44;for(let i=0;i<n;i++)for(let k=0;k<c;k++){const v=Math.round(Math.max(-1,Math.min(1,chs[k][i]))*8388607);
+  b.setUint8(o,v&255);b.setUint8(o+1,(v>>8)&255);b.setUint8(o+2,(v>>16)&255);o+=3}
+ return b.buffer}
+
+async function exportKit(){
+ const z=new JSZip(),gen=z.folder('Kit_General');
+ for(const [k,folder] of CATS){
+  const l=hits.filter(h=>h.k===k&&h.on);if(!l.length)continue;
+  const f=z.folder(folder);l.forEach(h=>f.file(h.name+'.wav',wav(h.chs,sr)));
+  gen.file(l[0].name+'.wav',wav(l[0].chs,sr))}
+ const a=document.createElement('a');a.href=URL.createObjectURL(await z.generateAsync({type:'blob'}));
+ a.download='DrumKit.zip';a.click()}
+
+$('f').onchange=e=>e.target.files[0]&&run(e.target.files[0]);
+$('ex').onclick=exportKit;
+const dz=$('dz');
+dz.ondragover=e=>{e.preventDefault();dz.classList.add('over')};
+dz.ondragleave=()=>dz.classList.remove('over');
+dz.ondrop=e=>{e.preventDefault();dz.classList.remove('over');e.dataTransfer.files[0]&&run(e.dataTransfer.files[0])};
+</script>
+</body>
+</html>
