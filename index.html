@@ -19,6 +19,7 @@ h1{font-size:clamp(2rem,6vw,3.4rem);font-weight:800;letter-spacing:-.03em;line-h
 .drop.over,.drop:focus-within{border-color:var(--acc)}
 .drop input{position:absolute;opacity:0;width:1px;height:1px}
 .row{display:flex;gap:16px;align-items:center;flex-wrap:wrap;margin:16px 0}
+select,input[type=text]{padding:6px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--ink);font:inherit}
 input[type=number]{width:64px;padding:6px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--ink);font:inherit}
 button{font:inherit;cursor:pointer}
 .go{background:var(--acc);color:var(--accx);border:0;border-radius:10px;padding:10px 18px;font-weight:600}
@@ -41,7 +42,7 @@ h2 small{color:var(--mut);font-weight:400;margin-left:8px}
 <body>
 <main>
 <h1>Drum Kit Extractor</h1>
-<p class="note">Subí una canción. La página separa la batería con IA, detecta cada golpe, lo clasifica, elige los mejores, los reconstruye y arma un kit para exportar. Todo se procesa en tu navegador. La primera vez descarga el modelo de IA (316 MB) y después lo guarda.</p>
+<p class="note">Subí una canción. La página separa la batería con IA, detecta cada golpe, lo clasifica, elige los mejores, los reconstruye y arma un kit para exportar. La separación se puede hacer en un Space de Hugging Face (rápido) o en tu navegador (más lento; la primera vez descarga un modelo de 316 MB). El resto se procesa en tu navegador.</p>
 
 <label class="drop" id="dz">
   <input type="file" id="f" accept="audio/*">
@@ -50,7 +51,8 @@ h2 small{color:var(--mut);font-weight:400;margin-left:8px}
 </label>
 
 <div class="row">
-  <label><input type="checkbox" id="isdrums"> Mi archivo ya es solo batería (omitir la separación)</label>
+  <label>Separar la batería con <select id="eng"><option value="space">un Space de Hugging Face (rápido)</option><option value="local">mi navegador (lento)</option><option value="none">nada: mi archivo ya es solo batería</option></select></label>
+  <label id="splb">Space <input type="text" id="sp" placeholder="usuario/drumkit-separator" size="28"></label>
   <label>Golpes por categoría <input type="number" id="max" value="6" min="1" max="20"></label>
   <label><input type="checkbox" id="o-sub" checked> Reforzar grave en kicks</label>
   <label><input type="checkbox" id="o-atk" checked> Realzar ataque</label>
@@ -206,6 +208,32 @@ async function separateDrums(buf){
  const out=ctx.createBuffer(2,oL.length,44100);out.copyToChannel(oL,0);out.copyToChannel(oR,1);
  drumsBuf=out;$('dl').hidden=false;return out}
 
+// Separación en un Space de Hugging Face (Demucs en CPU) usando la API de Gradio
+async function separateSpace(file){
+ const id=$('sp').value.trim(),st=$('st'),pg=$('pg');
+ if(!id)throw new Error('escribí el nombre de tu Space (usuario/nombre)');
+ try{localStorage.setItem('drumkit-space',id)}catch{}
+ st.textContent='Conectando con el Space…';
+ const{Client,handle_file}=await import('./lib/gradio-client.js');
+ let c;
+ try{c=await Client.connect(id)}
+ catch{throw new Error('no se pudo conectar con el Space "'+id+'". Revisá el nombre y que esté activo: los Spaces gratuitos se duermen, abrí su página en Hugging Face para despertarlo')}
+ pg.hidden=false;pg.removeAttribute('value');
+ let res;
+ for await(const m of c.submit('/separar',[handle_file(file)],undefined,null,true)){
+  if(m.type==='status'){
+   if(m.stage==='pending')st.textContent=m.position!=null?`En cola en el Space (puesto ${m.position+1})…`:'Subiendo la canción y esperando al Space…';
+   else if(m.stage==='generating'){const p=m.progress_data&&m.progress_data[0],f=p&&p.progress;
+    if(f!=null){pg.max=1;pg.value=f}
+    st.textContent='Separando la batería en el Space'+(f!=null?' ('+Math.round(f*100)+' %)':'')+'…'}
+   else if(m.stage==='error')throw new Error(m.message||'el Space devolvió un error')}
+  if(m.type==='data')res=m.data}
+ pg.hidden=true;
+ const fd=res&&res[0];if(!fd||!fd.url)throw new Error('el Space no devolvió audio');
+ st.textContent='Descargando la batería separada…';
+ const buf=await ctx.decodeAudioData(await(await fetch(fd.url)).arrayBuffer());
+ drumsBuf=buf;$('dl').hidden=false;return buf}
+
 function dlDrums(){const a=document.createElement('a');
  a.href=URL.createObjectURL(new Blob([wav([drumsBuf.getChannelData(0),drumsBuf.getChannelData(1)],44100)],{type:'audio/wav'}));
  a.download='drums_stem.wav';a.click()}
@@ -215,8 +243,9 @@ async function run(file){
  try{
   $('st').textContent='Leyendo audio…';
   ctx=ctx||new AudioContext({sampleRate:44100});
-  let buf=await ctx.decodeAudioData(await file.arrayBuffer());
-  if(!$('isdrums').checked)buf=await separateDrums(buf);sr=buf.sampleRate;
+  const eng=$('eng').value;
+  let buf=eng==='space'?await separateSpace(file):await ctx.decodeAudioData(await file.arrayBuffer());
+  if(eng==='local')buf=await separateDrums(buf);sr=buf.sampleRate;
   const chs=[];for(let i=0;i<Math.min(2,buf.numberOfChannels);i++)chs.push(buf.getChannelData(i));
   const x=new Float32Array(buf.length);
   for(let i=0;i<x.length;i++){let s=0;for(const c of chs)s+=c[i];x[i]=s/chs.length}
@@ -285,6 +314,8 @@ async function exportKit(){
 $('f').onchange=e=>e.target.files[0]&&run(e.target.files[0]);
 $('ex').onclick=exportKit;
 $('dl').onclick=dlDrums;
+try{$('sp').value=localStorage.getItem('drumkit-space')||''}catch{}
+$('eng').onchange=()=>{$('splb').hidden=$('eng').value!=='space'};$('eng').onchange();
 function reprocess(){if(!hits.length)return;const o=opts();hits.forEach(h=>h.chs=slice(SRC,h.st,h.en,sr,h.k,o));$('st').textContent='Procesamiento actualizado.'}
 ['o-sub','o-atk','o-hf'].forEach(i=>$(i).onchange=reprocess);
 const dz=$('dz');
